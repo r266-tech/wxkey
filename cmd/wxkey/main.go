@@ -289,7 +289,7 @@ func runScan(args []string, doSetup bool) {
 	}
 
 	if doSetup || f.imageKey {
-		img, err := scanImageKey(pid, root, f.quiet)
+		img, err := scanImageKey(pid, root, f.quiet, scanImageKeyTimeout)
 		if err != nil {
 			out.ImageKeyError = err.Error()
 			logf(f.quiet, "[wxkey] image_key scan skipped/failed: %v\n", err)
@@ -529,7 +529,7 @@ func runImageKey(args []string) {
 		}
 		root = r
 	}
-	img, err := scanImageKey(pid, root, f.quiet)
+	img, err := scanImageKey(pid, root, f.quiet, imageKeyScanTimeout())
 	if err != nil {
 		if isPermissionErr(err) && !pidAlive(pid) {
 			fail("WeChat process %d exited before wxkey could read it (not a permission problem). Make sure WeChat opens and stays logged in, then rerun `wxkey bootstrap`.", pid)
@@ -661,7 +661,7 @@ func runBootstrap(args []string) {
 
 	if !needKeys {
 		fmt.Println("[INFO] Extracting image_key and updating config...")
-		res, err := runImageKeyCaptured(setupFlags)
+		res, err := waitForImageKey(setupFlags, imageKeyWait(), cleanup != nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[wxkey] image_key refresh failed during bootstrap.\n")
 			fmt.Fprintf(os.Stderr, "        Open an image in WeChat so a *_t.dat sample exists, then rerun `wxkey bootstrap`.\n")
@@ -1565,6 +1565,13 @@ func runSetupCaptured(f scanFlags, timeout time.Duration) (*setupOutput, error) 
 }
 
 func runImageKeyCaptured(f scanFlags) (*imageKeyCommandOutput, error) {
+	return runImageKeyCapturedTo(os.Stderr, f)
+}
+
+// runImageKeyCapturedTo is runImageKeyCaptured with the command's stderr, as
+// it runs, also written to echo. A failed command's stderr goes with the
+// error either way.
+func runImageKeyCapturedTo(echo io.Writer, f scanFlags) (*imageKeyCommandOutput, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -1576,7 +1583,7 @@ func runImageKeyCaptured(f scanFlags) (*imageKeyCommandOutput, error) {
 	if f.root != "" {
 		args = append(args, "--root", f.root)
 	}
-	out, stderr, err := runChildCaptured(75*time.Second, exe, args...)
+	out, stderr, err := runChildCapturedTo(echo, imageKeyCommandTimeout(), exe, args...)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		if msg != "" {
@@ -1593,6 +1600,207 @@ func runImageKeyCaptured(f scanFlags) (*imageKeyCommandOutput, error) {
 		return nil, fmt.Errorf("parse image-key output: %w (stdout %d bytes)", err, len(out))
 	}
 	return &res, nil
+}
+
+// imageKeyCommandTimeout bounds the whole image-key command: its memory scan's
+// own limit, plus time for finding the validation sample and for the sudo
+// rerun that does the scan on SIP machines.
+func imageKeyCommandTimeout() time.Duration {
+	return imageKeyScanTimeout() + 15*time.Second
+}
+
+// defaultImageKeyWait retries for as long as the PBKDF probe runs, which is
+// how long bootstrap already asks a human to wait for a click.
+const defaultImageKeyWait = defaultPBKDFProbeTimeout
+
+// imageKeyWait is how long bootstrap keeps retrying the image-key command;
+// WXKEY_IMAGE_KEY_WAIT overrides it. 0 means a single attempt.
+func imageKeyWait() time.Duration {
+	if d, ok := durationEnv("WXKEY_IMAGE_KEY_WAIT"); ok {
+		return d
+	}
+	return defaultImageKeyWait
+}
+
+// waitForImageKey runs the image-key command until it returns image_key,
+// retrying for up to wait. shadow says whether bootstrap launched a shadow
+// copy (otherwise it reads the user's own WeChat); it only picks the wording.
+//
+// On WeChat 4.2.2 the shadow copy always opens on its "进入微信" lock screen.
+// ensureWeChatReady returns a few seconds after launch, long before anyone has
+// clicked it, and image_key is not in that process's memory until the shadow
+// signs in. The single attempt bootstrap used to make right then could not
+// succeed, and the cleanup after it closed the shadow before there was any
+// chance to click.
+func waitForImageKey(f scanFlags, wait time.Duration, shadow bool) (*imageKeyCommandOutput, error) {
+	target := "WeChat"
+	if shadow {
+		target = "the shadow WeChat"
+	}
+	echo := imageKeyEcho(wait)
+	try := func(toRead scanFlags) (*imageKeyCommandOutput, error) {
+		return runImageKeyCapturedTo(echo, toRead)
+	}
+	return imageKeyWaiter{
+		try:    try,
+		alive:  imageKeyTargetAlive,
+		now:    time.Now,
+		sleep:  time.Sleep,
+		printf: fmt.Printf,
+		target: target,
+	}.run(f, wait)
+}
+
+// imageKeyEcho is where the image-key command's stderr goes while bootstrap
+// waits for image_key: nowhere until the wait is over, because the notice is
+// what the person at the Mac should read meanwhile. The command's error block
+// ends in "Rerun `wxkey bootstrap`", the one thing not to do while wxkey is
+// still waiting. A failed command's stderr goes with the error that ends the
+// wait, so nothing is lost. Without a wait there is one attempt, and it
+// reports as bootstrap always did.
+func imageKeyEcho(wait time.Duration) io.Writer {
+	if wait > 0 {
+		return io.Discard
+	}
+	return os.Stderr
+}
+
+// imageKeyTargetAlive reports whether the WeChat process image_key is read
+// from is still running: the one bootstrap pinned with --pid, or any WeChat
+// when the command picks one itself.
+func imageKeyTargetAlive(f scanFlags) bool {
+	if f.pid > 0 {
+		return pidAlive(f.pid)
+	}
+	pids, err := wechatPIDs()
+	return err == nil && len(pids) > 0
+}
+
+// imageKeyWaiter retries the image-key command until WeChat holds image_key.
+// The funcs exist so tests can stand in for the command, the process, the
+// clock and stdout.
+type imageKeyWaiter struct {
+	try    func(scanFlags) (*imageKeyCommandOutput, error)
+	alive  func(scanFlags) bool
+	now    func() time.Time
+	sleep  func(time.Duration)
+	printf func(format string, args ...any) (int, error)
+	// target names the process being read: "the shadow WeChat" or "WeChat".
+	target string
+}
+
+const imageKeyWaitNoticeEvery = 30 * time.Second
+
+// imageKeyWaitLastTry is how long before the deadline the last attempt starts,
+// so that it begins in time; it may finish after the deadline.
+const imageKeyWaitLastTry = time.Second
+
+const imageKeyWaitNotice = "[INFO] image_key is not in %s's memory yet. If its window shows “进入微信”, click it now (confirm on the phone if WeChat asks); wxkey keeps retrying for up to %s.\n"
+
+// run makes the first attempt at once, so a WeChat that is ready right away is
+// handled as before, then retries "not found" results until the deadline of
+// wait (wait <= 0: no retry). The last attempt starts up to a second before
+// the deadline and may finish after it; none starts later. It only returns
+// errors; the caller owns cleanup.
+func (w imageKeyWaiter) run(f scanFlags, wait time.Duration) (*imageKeyCommandOutput, error) {
+	var deadline time.Time
+	if wait > 0 {
+		deadline = w.now().Add(wait)
+	}
+	attempts := 0
+	var lastNotice time.Time
+	lastTry := false // the coming attempt starts inside the last second, so it is the last
+	for {
+		attempts++
+		res, err := w.try(f)
+		if err == nil {
+			if res == nil || res.ImageKey == nil || res.ImageKey.Key == "" {
+				return nil, errors.New("image-key command returned no image_key")
+			}
+			return res, nil
+		}
+		// A single attempt, or a failure another attempt cannot fix, is final.
+		if wait <= 0 || !isImageKeyNotFound(err) {
+			return nil, err
+		}
+		if !w.alive(f) {
+			return nil, w.exitedErr(f)
+		}
+		now := w.now()
+		remaining := deadline.Sub(now)
+		if remaining <= 0 || lastTry {
+			return nil, w.gaveUpErr(wait, attempts, err)
+		}
+		if remaining >= time.Second && (attempts == 1 || now.Sub(lastNotice) >= imageKeyWaitNoticeEvery) {
+			w.printf(imageKeyWaitNotice, w.target, formatDuration(remaining))
+			lastNotice = now
+		}
+		pause := imageKeyWaitPause(attempts)
+		if pause >= remaining-imageKeyWaitLastTry {
+			// The pause would leave no time for another attempt before the
+			// deadline: shorten it and make that attempt the last.
+			pause, lastTry = max(remaining-imageKeyWaitLastTry, 0), true
+		}
+		if pause > 0 {
+			w.sleep(pause)
+			if now := w.now(); !now.Before(deadline) {
+				return nil, w.gaveUpErr(wait, attempts, err)
+			}
+			if !w.alive(f) {
+				return nil, w.exitedErr(f)
+			}
+		}
+	}
+}
+
+// imageKeyWaitPause is how long to wait after the n-th consecutive "not
+// found": short at first, because people click within seconds, then backing
+// off so a long wait does not pile up attempts.
+func imageKeyWaitPause(failures int) time.Duration {
+	pause := 3 * time.Second
+	for i := 1; i < failures && pause < 15*time.Second; i++ {
+		pause *= 2
+	}
+	return min(pause, 15*time.Second)
+}
+
+func (w imageKeyWaiter) gaveUpErr(wait time.Duration, attempts int, last error) error {
+	return fmt.Errorf("image_key did not appear within %s: %s never signed in, or image_key never showed up in its memory. Last of %d attempts: %w",
+		formatDuration(wait), w.target, attempts, last)
+}
+
+func (w imageKeyWaiter) exitedErr(f scanFlags) error {
+	if f.pid > 0 {
+		return fmt.Errorf("%s (pid %d) exited before image_key appeared in its memory; rerun `wxkey bootstrap` and keep its window open until wxkey finishes", w.target, f.pid)
+	}
+	return fmt.Errorf("%s exited before image_key appeared in its memory; rerun `wxkey bootstrap` and keep its window open until wxkey finishes", w.target)
+}
+
+// isImageKeyNotFound reports whether err is the image-key command failing
+// only because WeChat does not hold image_key yet, which a later attempt can
+// find once it signs in. The command reports through its stderr, so this is an
+// allowlist of its error lines: the scan ending without the key ("image_key
+// not found after N candidates", or "not found within" its time limit) and
+// the wrapper the command prints around the error of its elevated rerun. Any
+// other error line it printed (no validation sample, task_for_pid refused, a
+// killed scan, ...) makes the failure final.
+func isImageKeyNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	const failLine = "[wxkey] ERROR: "
+	notFound, notFoundLine := false, failLine+"image-key scan: "+errImageKeyNotFound.Error()+" "
+	elevatedLine := failLine + "elevated wxkey run failed: "
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if !strings.HasPrefix(line, failLine) || strings.HasPrefix(line, elevatedLine) {
+			continue
+		}
+		if !strings.HasPrefix(line, notFoundLine) {
+			return false
+		}
+		notFound = true
+	}
+	return notFound
 }
 
 type pbkdfProbeFile struct {
@@ -2243,11 +2451,17 @@ func setupCommandTimeout() time.Duration {
 }
 
 func runChildCaptured(timeout time.Duration, exe string, args ...string) ([]byte, string, error) {
+	return runChildCapturedTo(os.Stderr, timeout, exe, args...)
+}
+
+// runChildCapturedTo is runChildCaptured with the command's stderr, as it
+// runs, also written to echo. The stderr is returned either way.
+func runChildCapturedTo(echo io.Writer, timeout time.Duration, exe string, args ...string) ([]byte, string, error) {
 	cmd := exec.Command(exe, args...)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	cmd.Stderr = io.MultiWriter(echo, &stderr)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, "", err
@@ -2919,7 +3133,7 @@ func reExecElevated() error {
 		"WXKEY_ORIG_HOME=" + origHome,
 		"WXKEY_ORIG_USER=" + origUser,
 	}
-	for _, name := range []string{"WXKEY_SETUP_TIMEOUT", "WXKEY_SCAN_TIMEOUT", "WXKEY_BOOTSTRAP_SCAN_TIMEOUT", "WXKEY_PBKDF_PROBE_TIMEOUT", "WXKEY_PBKDF_EARLY_STOP"} {
+	for _, name := range []string{"WXKEY_SETUP_TIMEOUT", "WXKEY_SCAN_TIMEOUT", "WXKEY_BOOTSTRAP_SCAN_TIMEOUT", "WXKEY_PBKDF_PROBE_TIMEOUT", "WXKEY_PBKDF_EARLY_STOP", "WXKEY_IMAGE_KEY_SCAN_TIMEOUT"} {
 		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 			args = append(args, name+"="+value)
 		}
