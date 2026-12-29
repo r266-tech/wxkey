@@ -1658,6 +1658,7 @@ func runPBKDFProbeCaptured(f scanFlags, cfgPath string) (*setupOutput, error) {
 		}
 		defer atFail(removeHome)()
 		childHome = home
+		logf(f.quiet, "[wxkey] shadow home: %s\n", home)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "wxkey-pbkdf-")
@@ -1837,7 +1838,8 @@ func pbkdfNoKeyDiagnosis(probe pbkdfProbeFile, root string) string {
 		return summary + "\n影子微信没有登录成功，所以没有解密数据库。请重跑 `wxkey bootstrap`，在弹出的影子微信窗口点“进入微信”，并在手机上确认登录。" +
 			"\nNo PBKDF calls were observed. Keep the LLDB-launched WeChat window logged in, open one normal chat so WeChat decrypts DBs, then rerun `wxkey bootstrap`. On slow machines use `WXKEY_PBKDF_PROBE_TIMEOUT=5m wxkey bootstrap`."
 	case kdfHits == 0 && macHits == 0:
-		return summary + "\nPBKDF ran, but none of its salts matched this DB root. This usually means wxkey selected the wrong WeChat account directory; pass the correct `--root .../xwechat_files/<wxid>` or set WECHAT_CLI_DB_ROOT."
+		return summary + "\nPBKDF ran, but none of its salts matched this DB root. This usually means wxkey selected the wrong WeChat account directory; pass the correct `--root .../xwechat_files/<wxid>` or set WECHAT_CLI_DB_ROOT." +
+			" If the shadow's own data path (the WeChatAppEx --wechat-files-path shown by ps) is not under the shadow home printed above, macOS relocated that HOME and the shadow opened fresh, empty DBs there instead of the cloned ones."
 	default:
 		return summary + "\nPBKDF ran and matched local DB salts, but no derived key verified page-1 HMAC. This WeChat build may have changed key derivation; update wechat-cli/wxkey and send this diagnostic line to the maintainer."
 	}
