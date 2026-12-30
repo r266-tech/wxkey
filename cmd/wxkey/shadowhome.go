@@ -21,6 +21,14 @@ import (
 // real container's small, key-relevant parts. The DB files keep the same salts,
 // so the keys WeChat derives there are valid for the real DBs. The real
 // container is only read, never written by the shadow.
+//
+// The home lives in ~/.cache, not next to the shadow .app. With the home
+// under ~/Library/Application Support/wx-mcp/, WeChat 4.2.2 on macOS 27.0.1
+// was seen to put its data under ~/Library/Containers/wx-mcp/ instead, that
+// prefix swapped (containermanagerd then adopts the directory): the shadow
+// started on empty data there and never opened the cloned DBs. Whether
+// macOS or WeChat rewrites the path is not known, so the home stays outside
+// ~/Library altogether.
 
 const shadowHomeName = "WeChat-shadow-home"
 
@@ -47,6 +55,12 @@ func containerDocumentsForRoot(root string) (string, bool) {
 	return docs, true
 }
 
+// shadowHomePath is the HOME the shadow WeChat runs with. It must stay
+// outside ~/Library; see the note at the top of this file.
+func shadowHomePath() string {
+	return filepath.Join(effectiveUserHome(), ".cache", "wx-mcp", shadowHomeName)
+}
+
 func shadowHomeEnv(home string) []string {
 	if home == "" {
 		return nil
@@ -64,14 +78,13 @@ func prepareShadowHome(root string) (string, func(), error) {
 	if !ok {
 		return "", noop, nil
 	}
-	_, rootPath, _, err := validateShadowWeChatPath(shadowWeChatPath())
-	if err != nil {
+	if _, _, _, err := validateShadowWeChatPath(shadowWeChatPath()); err != nil {
 		return "", noop, err
 	}
-	if err := removeShadowHome(rootPath); err != nil {
+	if err := removeShadowHome(); err != nil {
 		return "", noop, fmt.Errorf("remove stale shadow home: %w", err)
 	}
-	home := filepath.Join(rootPath, shadowHomeName)
+	home := shadowHomePath()
 	dstDocs := filepath.Join(home, shadowHomeRelDocuments())
 	var once sync.Once
 	cleanup := func() {
@@ -79,7 +92,7 @@ func prepareShadowHome(root string) (string, func(), error) {
 			if envTrue("WXKEY_KEEP_SHADOW_HOME") {
 				return
 			}
-			_ = removeShadowHome(rootPath)
+			_ = removeShadowHome()
 		})
 	}
 	if err := mkdirAsInvokingUser(dstDocs); err != nil {
@@ -97,22 +110,24 @@ func prepareShadowHome(root string) (string, func(), error) {
 	return home, cleanup, nil
 }
 
-func removeShadowHome(rootPath string) error {
-	root, err := openManagedShadowRoot(rootPath)
+func removeShadowHome() error {
+	home := shadowHomePath()
+	root, err := openManagedShadowRoot(filepath.Dir(home))
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	if info, err := root.Lstat(shadowHomeName); err == nil {
+	name := filepath.Base(home)
+	if info, err := root.Lstat(name); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return fmt.Errorf("%s is not a real directory", filepath.Join(rootPath, shadowHomeName))
+			return fmt.Errorf("%s is not a real directory", home)
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else {
 		return err
 	}
-	return root.RemoveAll(shadowHomeName)
+	return root.RemoveAll(name)
 }
 
 func mkdirAsInvokingUser(path string) error {

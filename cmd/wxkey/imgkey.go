@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/md5"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -35,7 +36,14 @@ type imageKeyTemplate struct {
 	xorKey    *int
 }
 
-func scanImageKey(pid int, root string, quiet bool) (*imageKeyOutput, error) {
+// errImageKeyNotFound marks the scan errors that mean WeChat does not hold
+// image_key in memory yet. They are the only image-key failures bootstrap
+// retries; isImageKeyNotFound in main.go matches on this text.
+var errImageKeyNotFound = errors.New("image_key not found")
+
+// scanImageKey reads image_key out of WeChat's memory, giving up the scan
+// after timeout.
+func scanImageKey(pid int, root string, quiet bool, timeout time.Duration) (*imageKeyOutput, error) {
 	tpl, err := findImageKeyTemplate(root)
 	if err != nil {
 		return nil, err
@@ -125,18 +133,30 @@ func scanImageKey(pid int, root string, quiet bool) (*imageKeyOutput, error) {
 				carry = append(carry[:0], view...)
 			}
 			off += n
-			if time.Since(start) > scanImageKeyTimeout {
+			if time.Since(start) > timeout {
 				out.Elapsed = time.Since(start)
-				return nil, fmt.Errorf("image_key not found within %s after %d candidates using template %s", scanImageKeyTimeout, out.Candidates, tpl.path)
+				return nil, fmt.Errorf("%w within %s after %d candidates using template %s", errImageKeyNotFound, timeout, out.Candidates, tpl.path)
 			}
 		}
 	}
 	out.Elapsed = time.Since(start)
-	return nil, fmt.Errorf("image_key not found after %d candidates using template %s", out.Candidates, tpl.path)
+	return nil, fmt.Errorf("%w after %d candidates using template %s", errImageKeyNotFound, out.Candidates, tpl.path)
 }
 
 const scanImageKeyMaxRegionSize = 500 * 1024 * 1024
 const scanImageKeyTimeout = 60 * time.Second
+
+// imageKeyScanTimeout is the limit of the memory scan the image-key command
+// makes, which bootstrap's image-key refresh runs. A large, signed-in WeChat
+// may need more than the default: WXKEY_IMAGE_KEY_SCAN_TIMEOUT raises it with
+// a positive duration (a bare number counts as seconds). Other values keep
+// the default. The setup command's own image-key scan keeps the default.
+func imageKeyScanTimeout() time.Duration {
+	if d, ok := durationEnv("WXKEY_IMAGE_KEY_SCAN_TIMEOUT"); ok && d > 0 {
+		return d
+	}
+	return scanImageKeyTimeout
+}
 
 func imageKeyCandidates(buf []byte) []string {
 	var out []string
