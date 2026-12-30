@@ -68,13 +68,16 @@ wxkey bootstrap
 6. 写入 `~/.config/wxcli/config.json`（若 wechat-cli 已用钥匙串存 key，之后运行 `wechat-cli keychain migrate`）。
 
 WeChat 4.2+ / macOS 新版的“App 数据保护”会拒绝 ad-hoc 签名的 shadow 访问官方微信容器（`~/Library/Containers/com.tencent.xinWeChat`）。
-所以 shadow 运行在 `~/Library/Application Support/wx-mcp/WeChat-shadow-home`：这是官方容器里账号 DB、配置和登录状态的 APFS clone（跳过 msg/cache/log 等大目录，几乎不占空间），结束后删除。shadow 只写这份副本，不写真实容器。
+所以 shadow 运行在 `~/.cache/wx-mcp/WeChat-shadow-home`：这是官方容器里账号 DB、配置和登录状态的 APFS clone（跳过 msg/cache/log 等大目录，几乎不占空间），结束后删除。shadow 只写这份副本，不写真实容器。
+这份副本刻意不放在 `~/Library` 下（shadow 的 .app 位置不变，仍在 `~/Library/Application Support/wx-mcp/`）。它原来和 .app 放在一起；在一台 macOS 27.0.1 + 微信 4.2.2 的机器上实测，shadow 的数据被写到了 `~/Library/Containers/wx-mcp/` 下，它打开的是那里新建的空库而不是 clone，取不到任何 key。改址来自系统还是微信自身没有定论，所以整个 HOME 都挪出 `~/Library`。
 WeChat 4.x 每个账号所有 DB 的 key 都由同一个 32 字节密码派生（PBKDF2-HMAC-SHA512，256000 轮，盐为各 DB 的 salt），所以只要 shadow 打开任意一个 DB，wxkey 就能离线派生出全部 DB 的 key，包括微信本次没打开的库。
 如果 shadow 没能自动登录（停在“进入微信”或二维码），需要用户点“进入微信”并在手机上确认，否则 PBKDF 路线会在超时后报错。
 
 不需要关闭 SIP。不要把 admin 密码、config.json、DB key 或微信数据库发到 issue、聊天窗口或 agent 对话里。
 
 默认 key scan 最长跑 3 分钟，超时会退出并保留清晰错误，不会在安装脚本里无限挂住。需要维护者调长时可设置 `WXKEY_SETUP_TIMEOUT=5m`。
+
+已有 DB key、只缺 `image_key` 时，`bootstrap` 会启动 shadow 并从它的内存里取 `image_key`（本机 kvcomm cache 推导不出来时才读内存）。shadow 停在“进入微信”时密钥还不在它的内存里，所以 wxkey 会重试：shadow 启动后先试一次，取不到就按 3 秒、6 秒、12 秒、之后 15 秒的间隔再试，默认最多 5 分钟；窗口里出现“进入微信”时点它并在手机上确认。`WXKEY_IMAGE_KEY_WAIT=2m` 调整上限，`0` 表示只试一次。单次内存扫描默认最多 60 秒，`WXKEY_IMAGE_KEY_SCAN_TIMEOUT=2m` 可以调长。
 
 ## Agent 使用边界
 
