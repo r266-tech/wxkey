@@ -22,11 +22,13 @@ import (
 // so the keys WeChat derives there are valid for the real DBs. The real
 // container is only read, never written by the shadow.
 //
-// The home lives in ~/.cache, not next to the shadow .app: on macOS 27 a GUI
-// process whose HOME is under ~/Library/Application Support/<dir>/ gets that
-// prefix relocated to ~/Library/Containers/<dir>/ (containermanagerd then
-// adopts the directory). The shadow starts with empty data there and never
-// opens the cloned DBs.
+// The home lives in ~/.cache, not next to the shadow .app. With the home
+// under ~/Library/Application Support/wx-mcp/, WeChat 4.2.2 on macOS 27.0.1
+// was seen to put its data under ~/Library/Containers/wx-mcp/ instead, that
+// prefix swapped (containermanagerd then adopts the directory): the shadow
+// started on empty data there and never opened the cloned DBs. Whether
+// macOS or WeChat rewrites the path is not known, so the home stays outside
+// ~/Library altogether.
 
 const shadowHomeName = "WeChat-shadow-home"
 

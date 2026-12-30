@@ -94,7 +94,7 @@ func TestPrepareShadowHomeBuildsOutsideLibrary(t *testing.T) {
 	}
 	for _, forbidden := range []string{"Library/Application Support/", "Library/Containers/"} {
 		if strings.HasPrefix(shadowHome+"/", home+"/"+forbidden) {
-			t.Fatalf("shadow home %s is under ~/%s where macOS relocates or adopts it", shadowHome, forbidden)
+			t.Fatalf("shadow home %s is under ~/%s, where the shadow's data got relocated or adopted", shadowHome, forbidden)
 		}
 	}
 	cleanup()
